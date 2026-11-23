@@ -34,10 +34,24 @@
 #   Para voltar atrás: sudo rm -r /etc/systemd/system/pqch-minerar-testnet.service.d && sudo systemctl daemon-reload
 #   && sudo systemctl disable --now pqch-pool-testnet && sudo systemctl start pqch-minerar-testnet
 # Pode correr outra vez (recompila e reinstala o serviço; não pede morada nova se já houver uma).
+#
+# Rede principal (--rede main; por omissão é a testnet, como até aqui): RPC 29332, rede do pool na 29340,
+# stratum na 29341, serviço "pqch-pool-main" ligado ao pqchd-main, estado em /var/lib/pqch-pool-main e
+# moradas pqc1p... A âncora (sem carteira, sem mineradores):
+#   sudo deploy/instalar_pool_testnet.sh --rede main --user pqch --datadir /var/lib/pqch-main --threads 0 \
+#        --listen --stratum-publico 29341
 set -euo pipefail
 
-POOL_PORT=37890
-RPC_PORT=39332          # testnet
+REDE=testnet
+for ((i = 1; i <= $#; i++)); do
+	if [[ "${!i}" == "--rede" ]]; then j=$((i + 1)); REDE="${!j}"; fi
+done
+case "$REDE" in
+	testnet) POOL_PORT=37890; RPC_PORT=39332; CLI_NET="-testnet"; NODE_SVC=pqchd-testnet; PREFIX=pqct1p ;;
+	main) POOL_PORT=29340; RPC_PORT=29332; CLI_NET=""; NODE_SVC=pqchd-main; PREFIX=pqc1p ;;
+	*) echo "--rede main ou testnet"; exit 1 ;;
+esac
+SVC=pqch-pool-$REDE
 STRATUM_PORT=""; STRATUM_PUBLIC=0; NODE_USER=""; DATADIR=""; WALLET=""; MORADA=""; THREADS=1; FAST=""; LISTEN=0; PEERS=(); SUBST=0
 while (( $# )); do
 	case "$1" in
@@ -52,6 +66,7 @@ while (( $# )); do
 		--substituir-minerador) SUBST=1; shift ;;
 		--stratum-lan) STRATUM_PORT=$2; shift 2 ;;
 		--stratum-publico) STRATUM_PORT=$2; STRATUM_PUBLIC=1; shift 2 ;;
+		--rede) shift 2 ;;
 		*) echo "opção desconhecida: $1"; exit 1 ;;
 	esac
 done
@@ -64,8 +79,9 @@ id "$NODE_USER" >/dev/null || exit 1
 (( LISTEN || ${#PEERS[@]} )) || { echo "indique --listen e/ou pelo menos um --peer"; exit 1; }
 [[ -z "$STRATUM_PORT" || ( "$STRATUM_PORT" =~ ^[0-9]+$ && "$STRATUM_PORT" -ge 1024 && "$STRATUM_PORT" -le 65535 && "$STRATUM_PORT" != "$POOL_PORT" ) ]] || { echo "--stratum-lan: porta entre 1024 e 65535, diferente da $POOL_PORT"; exit 1; }
 (( THREADS <= $(nproc) )) || { echo "--threads $THREADS é mais do que os $(nproc) processadores desta máquina"; exit 1; }
-STATE=/var/lib/pqch-pool-testnet
+STATE=/var/lib/$SVC
 if (( SUBST )); then
+	[[ "$REDE" == testnet ]] || { echo "--substituir-minerador só existe na testnet"; exit 1; }
 	echo "== 0/4 Parar o minerador direto"
 	systemctl list-unit-files pqch-minerar-testnet.service | grep -q pqch-minerar-testnet || { echo "não há pqch-minerar-testnet nesta máquina"; exit 1; }
 	install -d -m 0750 -o "$NODE_USER" -g "$NODE_USER" "$STATE"
@@ -90,23 +106,29 @@ if [[ -n "$FAST" ]]; then
 fi
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-cli() { sudo -u "$NODE_USER" /usr/local/bin/pqch-cli -testnet -datadir="$DATADIR" "$@"; }
+cli() { sudo -u "$NODE_USER" /usr/local/bin/pqch-cli $CLI_NET -datadir="$DATADIR" "$@"; }
 
 echo "== 1/4 Compilar o pqch-pool"
 "$REPO/deploy/compilar.sh"
 
 echo "== 2/4 Morada e ligação ao pqchd"
-COOKIE=$(find "$DATADIR" -maxdepth 2 -name .cookie -path '*test*' | head -1)
-[[ -n "$COOKIE" ]] || { echo "não encontrei o cookie da testnet em $DATADIR (o pqchd-testnet está a correr?)"; exit 1; }
+if [[ "$REDE" == main ]]; then
+	COOKIE=$DATADIR/.cookie; [[ -f "$COOKIE" ]] || COOKIE=""
+else
+	COOKIE=$(find "$DATADIR" -maxdepth 2 -name .cookie -path '*test*' | head -1)
+fi
+[[ -n "$COOKIE" ]] || { echo "não encontrei o cookie da rede $REDE em $DATADIR (o $NODE_SVC está a correr?)"; exit 1; }
 install -d -m 0750 -o "$NODE_USER" -g "$NODE_USER" "$STATE"
-if [[ -n "$MORADA" ]]; then
+if (( THREADS == 0 )) && [[ -z "$MORADA" ]]; then
+	ADDR=""   # nó sem mineradores: não recebe recompensas, não precisa de morada
+elif [[ -n "$MORADA" ]]; then
 	ADDR=$MORADA
-	cli validateaddress "$ADDR" | grep -q '"isvalid": true' || { echo "morada inválida para a testnet: $ADDR"; exit 1; }
+	cli validateaddress "$ADDR" | grep -q '"isvalid": true' || { echo "morada inválida para a rede $REDE: $ADDR"; exit 1; }
 	echo "$ADDR" > "$STATE/morada"; chown "$NODE_USER:$NODE_USER" "$STATE/morada"
 elif [[ -s "$STATE/morada" ]]; then
 	ADDR=$(cat "$STATE/morada")
 else
-	cli listwallets >/dev/null 2>&1 || { echo "este pqchd não tem carteira (disablewallet=1): indique a morada das recompensas com --morada pqct1p..."; exit 1; }
+	cli listwallets >/dev/null 2>&1 || { echo "este pqchd não tem carteira (disablewallet=1): indique a morada das recompensas com --morada ${PREFIX}..."; exit 1; }
 	[[ -n "$WALLET" ]] || WALLET=$(cli listwallets | python3 -c 'import sys,json; w=json.load(sys.stdin); print(w[0] if w else "")')
 	# Depois de um reinício o pqchd pode não ter a carteira carregada: usa a primeira da pasta de dados.
 	[[ -n "$WALLET" ]] || WALLET=$(cli listwalletdir | python3 -c 'import sys,json; w=json.load(sys.stdin)["wallets"]; print(w[0]["name"] if w else "")')
@@ -115,28 +137,32 @@ else
 	ADDR=$(cli -rpcwallet="$WALLET" getnewaddress "pqch-pool")
 	echo "$ADDR" > "$STATE/morada"; chown "$NODE_USER:$NODE_USER" "$STATE/morada"
 fi
-[[ "$ADDR" == pqct1p* ]] || { echo "morada inesperada: $ADDR"; exit 1; }
-echo "recompensas do pool para $ADDR (carteira do pqchd)"
+if [[ -n "$ADDR" ]]; then
+	[[ "$ADDR" == ${PREFIX}* ]] || { echo "morada inesperada para a rede $REDE: $ADDR"; exit 1; }
+	echo "recompensas do pool para $ADDR"
+else
+	echo "nó sem mineradores: sem morada de recompensas"
+fi
 sudo -u "$NODE_USER" /usr/local/bin/pqch-pool --pqchd-check 127.0.0.1:$RPC_PORT "$COOKIE"
 
-echo "== 3/4 Serviço pqch-pool-testnet"
+echo "== 3/4 Serviço $SVC"
 MINERS=$(printf "%s," $(for _ in $(seq 1 "$THREADS"); do echo "$ADDR"; done)); MINERS=${MINERS%,}
 [[ -n "$MINERS" ]] || MINERS="-"   # --threads 0: só retransmite partilhas e serve o stratum (a âncora)
 NETOPTS=""
 (( LISTEN )) && NETOPTS="--p2p-port $POOL_PORT"
 for p in "${PEERS[@]}"; do NETOPTS="$NETOPTS --peer $p"; done
 [[ -n "$STRATUM_PORT" ]] && NETOPTS="$NETOPTS --stratum 0.0.0.0:$STRATUM_PORT"
-cat > /etc/systemd/system/pqch-pool-testnet.service <<UNIT
+cat > /etc/systemd/system/$SVC.service <<UNIT
 [Unit]
-Description=Nó do pool PQCH (testnet)
-After=network-online.target pqchd-testnet.service
+Description=Nó do pool PQCH ($REDE)
+After=network-online.target $NODE_SVC.service
 Wants=network-online.target
 
 [Service]
 User=$NODE_USER
 Group=$NODE_USER
 WorkingDirectory=$STATE
-ExecStart=/usr/local/bin/pqch-pool --pqch-pool 127.0.0.1:$RPC_PORT $COOKIE $MINERS --network testnet --share-time 10 --min-diff 1000 $FAST $NETOPTS --log $STATE/pool.jsonl
+ExecStart=/usr/local/bin/pqch-pool --pqch-pool 127.0.0.1:$RPC_PORT $COOKIE $MINERS --network $REDE --share-time 10 --min-diff 1000 $FAST $NETOPTS --log $STATE/pool.jsonl
 Restart=on-failure
 RestartSec=30
 Nice=10
@@ -150,13 +176,13 @@ ReadWritePaths=$STATE
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
-systemctl enable pqch-pool-testnet >/dev/null
-systemctl restart pqch-pool-testnet
+systemctl enable "$SVC" >/dev/null
+systemctl restart "$SVC"
 
 echo "== 4/4 Firewall"
 if (( LISTEN )); then
 	if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
-		ufw allow $POOL_PORT/tcp comment 'pqch-pool testnet' >/dev/null && echo "porta $POOL_PORT/tcp aberta"
+		ufw allow $POOL_PORT/tcp comment "pqch-pool $REDE" >/dev/null && echo "porta $POOL_PORT/tcp aberta"
 	else
 		echo "ufw não está ativa: abra a porta $POOL_PORT/tcp na firewall desta máquina"
 	fi
@@ -166,7 +192,7 @@ fi
 if [[ -n "$STRATUM_PORT" ]]; then
 	if (( STRATUM_PUBLIC )); then
 		if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
-			ufw allow "$STRATUM_PORT/tcp" comment 'pqch-pool stratum' >/dev/null
+			ufw allow "$STRATUM_PORT/tcp" comment "pqch-pool stratum $REDE" >/dev/null
 		fi
 		echo "stratum: porta $STRATUM_PORT/tcp aberta a qualquer endereço (veja também a firewall do painel do fornecedor)"
 	elif command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
@@ -179,5 +205,5 @@ if [[ -n "$STRATUM_PORT" ]]; then
 	fi
 fi
 sleep 5
-systemctl --no-pager --lines=5 status pqch-pool-testnet | sed -n '1,4p'
-echo "Pronto. Registo: journalctl -u pqch-pool-testnet -f   Partilhas: $STATE/pool.jsonl"
+systemctl --no-pager --lines=5 status "$SVC" | sed -n '1,4p'
+echo "Pronto. Registo: journalctl -u $SVC -f   Partilhas: $STATE/pool.jsonl"
