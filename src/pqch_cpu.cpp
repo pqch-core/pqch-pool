@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "common.h" // MSVC warning settings (/Wall /WX) and <windows.h>, as every other file of the project
 #include "pqch_cpu.h"
 
 #include <algorithm>
