@@ -127,7 +127,8 @@ void p2pool_usage()
 		"--pqch-pool host:port cookie|user:password addr,addr,...  PQCH (phase A): one pool node, one built-in miner per address\n"
 		"                          [--share-time S] [--min-diff D] [--seconds N] [--log FILE]\n"
 		"                          [--p2p-port P] [--peer ip:port]... [--network main|testnet|regtest] [--fast]\n"
-		"--pqch-miner ip:port address [--threads N] [--fast] [--seconds N]  PQCH (phase C): mine on a pool node's stratum\n"
+		"                          [--stratum ip:port] [--no-affinity] (miner threads: one per core, each pinned)\n"
+		"--pqch-miner ip:port address [--threads N] [--fast] [--seconds N] [--no-affinity]  PQCH (phase C): mine on a pool node's stratum\n"
 		"--pqchd-mine-test host:port cookie|user:password addr:weight,...  PQCH (regtest): mine one block paying these addresses, then exit\n"
 		"--help                    Show this help message\n\n"
 		"Example command line:\n\n"
@@ -358,6 +359,10 @@ int main(int argc, char* argv[])
 			pqch_pool_options.fast = true;
 			continue;
 		}
+		if (run_pqch_pool && !strcmp(argv[i], "--no-affinity")) {
+			pqch_pool_options.affinity = false;
+			continue;
+		}
 
 		if (!strcmp(argv[i], "--pqch-miner") && (i + 2 < argc)) {
 			pqch_miner_options.pool = argv[i + 1];
@@ -372,6 +377,10 @@ int main(int argc, char* argv[])
 		}
 		if (run_pqch_miner && !strcmp(argv[i], "--fast")) {
 			pqch_miner_options.fast = true;
+			continue;
+		}
+		if (run_pqch_miner && !strcmp(argv[i], "--no-affinity")) {
+			pqch_miner_options.affinity = false;
 			continue;
 		}
 		if (!strcmp(argv[i], "--pqchd-mine-test") && (i + 3 < argc)) {

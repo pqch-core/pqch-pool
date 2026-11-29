@@ -63,9 +63,17 @@ p2pool --pqch-pool 127.0.0.1:<rpcport> <cookie> <P2MR address>,<P2MR address> \
        [--share-time 10] [--min-diff 100000] [--seconds 0] [--log pqch-pool.jsonl] \
        [--p2p-port 37890] [--peer <ip:port>]... [--network main|testnet|regtest] [--fast] [--stratum <ip:port>]
 # "-" instead of the addresses: a node without miners (needs --network)
-p2pool --pqch-miner <pool node ip>:<stratum port> <P2MR address> [--threads N] [--fast] [--seconds N]
+p2pool --pqch-miner <pool node ip>:<stratum port> <P2MR address> [--threads N] [--fast] [--seconds N] [--no-affinity]
 # phase C: a miner without a node; every share it finds is paid to its address by PPLNS
 ```
+
+Mining speed (fast mode): one miner thread per physical core is usually fastest. Each miner thread is pinned to
+one core, first one logical CPU of every core, then the second (SMT) ones (`--no-affinity`: not pinned). The
+dataset (about 2 GiB) and every thread's scratchpad (2 MiB) go to large pages when the system has them: on Linux
+`sudo sysctl -w vm.nr_hugepages=1100` (1040 pages for the dataset plus one per thread), kept in
+`/etc/sysctl.d/90-pqch-hugepages.conf`; on Windows the right "Lock pages in memory" and running as administrator.
+Both modes log the exact hashrate once a minute (hashes counted, not estimated from shares) and whether the
+dataset and the scratchpads are in large pages, e.g. `hashrate 4900 H/s; large pages: dataset yes, scratchpads 8/8`.
 
 Acceptance tests against a real `pqchd` (also in CI, job "Pool against pqchd"):
 `tests/pqch/regtest_mine.sh`, `tests/pqch/regtest_pool.sh` and `tests/pqch/regtest_two_pools.sh` (two pqchd and

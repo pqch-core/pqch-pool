@@ -115,6 +115,7 @@ set(HEADERS
 	src/pqchd_client.h
 	src/pqch_block.h
 	src/pqch_pow.h
+	src/pqch_cpu.h
 	src/pqch_sidechain.h
 	src/pqch_share.h
 	src/pqch_p2p.h
@@ -161,6 +162,7 @@ set(SOURCES
 	src/pqchd_client.cpp
 	src/pqch_block.cpp
 	src/pqch_pow.cpp
+	src/pqch_cpu.cpp
 	src/pqch_sidechain.cpp
 	src/pqch_share.cpp
 	src/pqch_p2p.cpp

@@ -21,6 +21,7 @@
 #include "pqch_miner.h"
 #include "pqch_stratum.h"
 #include "pqch_pow.h"
+#include "pqch_cpu.h"
 #include "uv_util.h"
 #include "rapidjson_wrapper.h"
 #include <atomic>
@@ -72,6 +73,7 @@ struct Miner
 
 	std::atomic<bool> stop{ false };
 	std::atomic<uint64_t> hashes{ 0 };
+	std::vector<unsigned> cpus;  // logical CPUs for the worker threads (empty: not pinned)
 	uint64_t found = 0, accepted = 0, stale = 0, rejected = 0, last_hashes = 0, last_report = 0;
 
 	// ---------------------------------------------------------------- connection
@@ -252,8 +254,19 @@ struct Miner
 		if (now >= last_report + REPORT_SECONDS) {
 			const uint64_t h = hashes.load();
 			if (last_report) {
+				std::string pages;
+				if (opt.fast) {
+					unsigned large = 0, total = 0;
+					PowHasher::vm_counts(large, total);
+					// try only: the dataset may be being rebuilt, and this is the network thread
+					std::shared_lock<std::shared_mutex> r(dataset_lock, std::try_to_lock);
+					if (r.owns_lock()) {
+						pages = std::string("; large pages: dataset ") + (dataset.large_pages() ? "yes" : "no") + ", scratchpads "
+							+ std::to_string(large) + "/" + std::to_string(total);
+					}
+				}
 				LOGINFO(0, "hashrate " << (h - last_hashes) / (now - last_report) << " H/s; shares: " << accepted << " accepted, "
-					<< stale << " stale, " << rejected << " rejected");
+					<< stale << " stale, " << rejected << " rejected" << pages);
 			}
 			last_hashes = h;
 			last_report = now;
@@ -275,6 +288,7 @@ struct Miner
 
 	void worker(unsigned index)
 	{
+		if (!cpus.empty()) pin_current_thread(cpus[index % cpus.size()]);
 		PowHasher hasher;
 		uint8_t header[HEADER_SIZE];
 		while (!stop) {
@@ -338,7 +352,7 @@ struct Miner
 int run_miner(const MinerOptions& opt)
 {
 	if ((opt.pool.rfind(':') == std::string::npos) || opt.address.empty() || !opt.threads || (opt.threads > 256)) {
-		fprintf(stderr, "--pqch-miner ip:port address [--threads 1..256] [--fast] [--seconds N]\n");
+		fprintf(stderr, "--pqch-miner ip:port address [--threads 1..256] [--fast] [--seconds N] [--no-affinity]\n");
 		return 1;
 	}
 	Miner m;
@@ -353,9 +367,17 @@ int run_miner(const MinerOptions& opt)
 	uv_timer_start(&m.timer, [](uv_timer_t* t) { static_cast<Miner*>(t->data)->on_timer(); }, 1000, 1000);
 	m.connect();
 
+	const unsigned cores = physical_core_count();
+	if (opt.affinity) m.cpus = mining_cpu_order();
+	const char* pinned = m.cpus.empty() ? "threads not pinned" : "each thread pinned to one core";
 	std::vector<std::thread> threads;
 	for (unsigned i = 0; i < opt.threads; ++i) threads.emplace_back([&m, i]() { m.worker(i); });
-	LOGINFO(0, "PQCH miner: " << opt.threads << " thread(s), " << (opt.fast ? "fast" : "light") << " mode, pool " << opt.pool);
+	LOGINFO(0, "PQCH miner: " << opt.threads << " thread(s), " << (opt.fast ? "fast" : "light") << " mode, pool " << opt.pool
+		<< "; " << (cores ? std::to_string(cores) : std::string("?")) << " physical cores; "
+		<< pinned);
+	if (cores && (opt.threads > cores)) {
+		LOGWARN(0, "more threads (" << opt.threads << ") than physical cores (" << cores << "): RandomX is usually faster with one thread per core");
+	}
 
 	uv_timer_t stopper{};
 	if (opt.seconds) {

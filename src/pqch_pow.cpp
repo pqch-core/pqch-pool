@@ -17,8 +17,10 @@
 
 #include "common.h"
 #include "pqch_pow.h"
+#include "pqch_cpu.h"
 #include "randomx.h"
 #include <algorithm>
+#include <atomic>
 #include <thread>
 
 LOG_CATEGORY(PqchPoW)
@@ -37,7 +39,16 @@ randomx_flags cache_flags(bool jit)
 	return static_cast<randomx_flags>(f);
 }
 
+std::atomic<unsigned> g_vms{ 0 };       // fast-mode VMs alive
+std::atomic<unsigned> g_vmsLarge{ 0 };  // ... with the scratchpad in large pages
+
 } // namespace
+
+void PowHasher::vm_counts(unsigned& with_large_pages, unsigned& total)
+{
+	with_large_pages = g_vmsLarge.load();
+	total = g_vms.load();
+}
 
 PowDataset::~PowDataset()
 {
@@ -57,7 +68,16 @@ bool PowDataset::prepare(const hash& key, unsigned threads)
 	if (!m_dataset) {
 		int f = randomx_get_flags() | RANDOMX_FLAG_FULL_MEM | RANDOMX_FLAG_LARGE_PAGES;
 		m_dataset = randomx_alloc_dataset(static_cast<randomx_flags>(f));
+		m_largePages = (m_dataset != nullptr);
 		if (!m_dataset) m_dataset = randomx_alloc_dataset(static_cast<randomx_flags>(f & ~RANDOMX_FLAG_LARGE_PAGES));
+		if (m_dataset) {
+			if (m_largePages) {
+				LOGINFO(0, "RandomX dataset in large pages");
+			}
+			else {
+				LOGWARN(0, "RandomX dataset NOT in large pages (slower); " << large_pages_hint());
+			}
+		}
 	}
 	if (!m_cache || !m_dataset) {
 		LOGERR(0, "RandomX fast mode: cannot allocate the dataset (about 2 GiB of memory)");
@@ -87,16 +107,21 @@ bool PowHasher::use_dataset(const PowDataset& d)
 {
 	if (m_vm && (m_datasetGeneration == d.generation())) return true;
 	release();
-	int f = cache_flags(true) | RANDOMX_FLAG_FULL_MEM | RANDOMX_FLAG_V2;
-	m_vm = randomx_create_vm(static_cast<randomx_flags>(f), nullptr, d.dataset());
-	if (!m_vm) {
-		f &= ~(RANDOMX_FLAG_JIT | RANDOMX_FLAG_SECURE);
+	// The scratchpad (2 MiB per thread) in large pages when the system has them, as the dataset.
+	const int base = cache_flags(true) | RANDOMX_FLAG_FULL_MEM | RANDOMX_FLAG_V2;
+	for (int f : { base | RANDOMX_FLAG_LARGE_PAGES, base, (base & ~(RANDOMX_FLAG_JIT | RANDOMX_FLAG_SECURE)) }) {
 		m_vm = randomx_create_vm(static_cast<randomx_flags>(f), nullptr, d.dataset());
+		if (m_vm) {
+			m_vmLargePages = (f & RANDOMX_FLAG_LARGE_PAGES) != 0;
+			break;
+		}
 	}
 	if (!m_vm) {
 		LOGERR(0, "RandomX fast mode: cannot create a virtual machine");
 		return false;
 	}
+	++g_vms;
+	if (m_vmLargePages) ++g_vmsLarge;
 	m_datasetGeneration = d.generation();
 	return true;
 }
@@ -108,6 +133,11 @@ PowHasher::~PowHasher()
 
 void PowHasher::release()
 {
+	if (m_vm && m_datasetGeneration) {
+		--g_vms;
+		if (m_vmLargePages) --g_vmsLarge;
+	}
+	m_vmLargePages = false;
 	if (m_vm) randomx_destroy_vm(m_vm);
 	if (m_cache) randomx_release_cache(m_cache);
 	m_vm = nullptr;

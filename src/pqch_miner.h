@@ -32,9 +32,10 @@ struct MinerOptions
 	unsigned threads = 1;
 	bool fast = false;         // RandomX fast mode (about 2 GiB of memory, several times faster)
 	uint64_t seconds = 0;      // run time; 0 = until stopped
+	bool affinity = true;      // pin each thread to one core (--no-affinity: don't)
 };
 
-// `pqch-pool --pqch-miner <ip:port> <address> [--threads N] [--fast] [--seconds N]`.
+// `pqch-pool --pqch-miner <ip:port> <address> [--threads N] [--fast] [--seconds N] [--no-affinity]`.
 // Exit 0 if no share was rejected (other than stale ones), 1 otherwise or if the pool refused the login.
 int run_miner(const MinerOptions& opt);
 

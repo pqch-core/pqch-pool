@@ -28,6 +28,7 @@
 #include "pqch_share.h"
 #include "pqch_p2p.h"
 #include "pqch_pow.h"
+#include "pqch_cpu.h"
 #include "pqch_stratum.h"
 #include "json_rpc_request.h"
 #include <atomic>
@@ -106,6 +107,9 @@ struct Pool : public P2PHandler, public StratumHandler
 	static constexpr uint64_t SYNC_BEHIND_SHARES = 2;
 	bool was_syncing = false;
 	uv_timer_t sync_timer{};
+	uv_timer_t rate_timer{};              // the built-in miners' hashrate, once a minute
+	uint64_t rate_hashes = 0, rate_time = 0;
+	std::vector<unsigned> cpus;           // logical CPUs for the miner threads (empty: not pinned)
 
 	bool syncing() const
 	{
@@ -540,6 +544,7 @@ struct Pool : public P2PHandler, public StratumHandler
 
 	void miner_thread(size_t index)
 	{
+		if (!cpus.empty()) pin_current_thread(cpus[index % cpus.size()]);
 		PowHasher hasher;
 		uint8_t header[HEADER_SIZE];
 		uint32_t nonce = 0;
@@ -697,9 +702,53 @@ int run_pool(const PoolOptions& opt)
 		pool.stratum = stratum;
 	}
 
+	const size_t nminers = pool.miner_scripts.size();
+	if (nminers) {
+		const unsigned cores = physical_core_count();
+		if (opt.affinity) pool.cpus = mining_cpu_order();
+		const char* pinned = pool.cpus.empty() ? "threads not pinned" : "each thread pinned to one core";
+		const bool fast = opt.fast;
+		LOGINFO(0, nminers << " miner thread(s), " << (fast ? "fast" : "light") << " mode; " << (cores ? std::to_string(cores) : std::string("?"))
+			<< " physical cores; " << pinned);
+		if (cores && (nminers > cores)) {
+			LOGWARN(0, "more miner threads (" << nminers << ") than physical cores (" << cores << "): RandomX is usually faster with one thread per core");
+		}
+	}
 	std::vector<std::thread> threads;
-	for (size_t i = 0; i < pool.miner_scripts.size(); ++i) {
+	for (size_t i = 0; i < nminers; ++i) {
 		threads.emplace_back([&pool, i]() { pool.miner_thread(i); });
+	}
+
+	// the built-in miners' hashrate, once a minute (exact: hashes counted, not estimated from shares)
+	uv_timer_init(loop, &pool.rate_timer);
+	pool.rate_timer.data = &pool;
+	if (nminers) {
+		uv_timer_start(&pool.rate_timer, [](uv_timer_t* t) {
+			Pool* pl = static_cast<Pool*>(t->data);
+			const uint64_t now = microseconds_since_epoch();
+			const uint64_t h = pl->hashes.load();
+			if (pl->rate_time && (h > pl->rate_hashes)) {
+				unsigned large = 0, total = 0;
+				PowHasher::vm_counts(large, total);
+				const uint64_t rate = (h - pl->rate_hashes) * 1000000 / std::max<uint64_t>(1, now - pl->rate_time);
+				if (pl->opt.fast) {
+					// try only: the dataset may be being rebuilt, and this is the loop thread
+					std::shared_lock<std::shared_mutex> r(pl->dataset_lock, std::try_to_lock);
+					if (r.owns_lock()) {
+						LOGINFO(0, "hashrate " << rate << " H/s; large pages: dataset " << (pl->dataset.large_pages() ? "yes" : "no")
+							<< ", scratchpads " << large << "/" << total);
+					}
+					else {
+						LOGINFO(0, "hashrate " << rate << " H/s");
+					}
+				}
+				else {
+					LOGINFO(0, "hashrate " << rate << " H/s (light mode)");
+				}
+			}
+			pl->rate_hashes = h;
+			pl->rate_time = now;
+		}, 60000, 60000);
 	}
 
 	// stop after opt.seconds (0 = run until killed); then let the last block submissions finish
@@ -715,6 +764,8 @@ int run_pool(const PoolOptions& opt)
 			if (pl->stratum) pl->stratum->stop();
 			uv_timer_stop(&pl->sync_timer);
 			uv_close(reinterpret_cast<uv_handle_t*>(&pl->sync_timer), nullptr);
+			uv_timer_stop(&pl->rate_timer);
+			uv_close(reinterpret_cast<uv_handle_t*>(&pl->rate_timer), nullptr);
 			uv_close(reinterpret_cast<uv_handle_t*>(t), nullptr);
 			uv_timer_t* closer = new uv_timer_t{};
 			uv_timer_init(t->loop, closer);

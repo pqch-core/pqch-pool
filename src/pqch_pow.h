@@ -43,10 +43,12 @@ public:
 	randomx_dataset* dataset() const { return m_dataset; }
 	const hash& key() const { return m_key; }
 	uint64_t generation() const { return m_generation; } // changes with every rebuild
+	bool large_pages() const { return m_largePages; }     // the dataset is in large pages (huge pages)
 
 private:
 	randomx_cache* m_cache = nullptr;
 	randomx_dataset* m_dataset = nullptr;
+	bool m_largePages = false;
 	hash m_key;
 	bool m_ready = false;
 	uint64_t m_generation = 0;
@@ -68,6 +70,9 @@ public:
 	// RandomX v2 hash of `data` (the 80-byte header). Not thread-safe: one PowHasher per thread.
 	hash calculate(const void* data, size_t size);
 
+	// Fast-mode virtual machines alive in this process, and how many have their scratchpad in large pages.
+	static void vm_counts(unsigned& with_large_pages, unsigned& total);
+
 private:
 	void release();
 
@@ -76,6 +81,7 @@ private:
 	randomx_cache* m_cache = nullptr;
 	randomx_vm* m_vm = nullptr;
 	uint64_t m_datasetGeneration = 0;  // 0: light mode
+	bool m_vmLargePages = false;       // fast-mode VM with its scratchpad in large pages
 };
 
 } // namespace pqch
