@@ -41,6 +41,20 @@ namespace pqch {
 
 namespace {
 
+#ifdef _WIN32
+// The project builds for _WIN32_WINNT 0x0600 (Vista), whose headers do not declare these Windows 7 functions:
+// take them from kernel32 at run time (every supported Windows has them).
+typedef BOOL(WINAPI* GetLpiEx)(LOGICAL_PROCESSOR_RELATIONSHIP, PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, PDWORD);
+typedef BOOL(WINAPI* SetGroupAff)(HANDLE, const GROUP_AFFINITY*, PGROUP_AFFINITY);
+
+template<typename T>
+T kernel32(const char* name)
+{
+	HMODULE k = GetModuleHandleW(L"kernel32.dll");
+	return k ? reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(k, name))) : nullptr;
+}
+#endif
+
 // For each physical core, its logical CPUs in increasing order; cores ordered by their first logical CPU.
 std::vector<std::vector<unsigned>> cores()
 {
@@ -48,12 +62,14 @@ std::vector<std::vector<unsigned>> cores()
 #ifdef _WIN32
 	// Windows numbers logical CPUs inside processor groups (64 per group); this miner uses group 0 only,
 	// which covers every desktop and laptop CPU (up to 64 logical CPUs).
+	const GetLpiEx get_info = kernel32<GetLpiEx>("GetLogicalProcessorInformationEx");
+	if (!get_info) return out;
 	DWORD len = 0;
-	GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+	get_info(RelationProcessorCore, nullptr, &len);
 	if (len == 0) return out;
 	std::vector<char> buf(len);
 	auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data());
-	if (!GetLogicalProcessorInformationEx(RelationProcessorCore, info, &len)) return out;
+	if (!get_info(RelationProcessorCore, info, &len)) return out;
 	for (DWORD off = 0; off < len;) {
 		auto* p = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
 		if ((p->Relationship == RelationProcessorCore) && (p->Processor.GroupCount >= 1) && (p->Processor.GroupMask[0].Group == 0)) {
@@ -121,10 +137,12 @@ bool pin_current_thread(unsigned cpu)
 {
 #ifdef _WIN32
 	if (cpu >= 64) return false;
+	const SetGroupAff set_aff = kernel32<SetGroupAff>("SetThreadGroupAffinity");
+	if (!set_aff) return false;
 	GROUP_AFFINITY a{};
 	a.Group = 0;
 	a.Mask = static_cast<KAFFINITY>(1) << cpu;
-	return SetThreadGroupAffinity(GetCurrentThread(), &a, nullptr) != 0;
+	return set_aff(GetCurrentThread(), &a, nullptr) != 0;
 #elif defined(__linux__)
 	if (cpu >= CPU_SETSIZE) return false;
 	cpu_set_t set;
