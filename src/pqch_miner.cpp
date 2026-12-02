@@ -70,6 +70,8 @@ struct Miner
 	std::atomic<uint64_t> job_generation{ 0 }; // 0: no job
 	PowDataset dataset;
 	std::shared_mutex dataset_lock;
+	// threads waiting to rebuild the dataset: the others stop taking the shared lock meanwhile (see pqch_pool.cpp)
+	std::atomic<unsigned> dataset_waiting{ 0 };
 
 	std::atomic<bool> stop{ false };
 	std::atomic<uint64_t> hashes{ 0 };
@@ -291,6 +293,7 @@ struct Miner
 		if (!cpus.empty()) pin_current_thread(cpus[index % cpus.size()]);
 		PowHasher hasher;
 		uint8_t header[HEADER_SIZE];
+		uint64_t last_gen = 0, next_n = 0; // where to go on after a pause in the same job
 		while (!stop) {
 			const uint64_t gen = job_generation.load();
 			if (!gen) {
@@ -303,21 +306,32 @@ struct Miner
 				j = job;
 			}
 			if (opt.fast) {
+				if (dataset_waiting.load()) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+					continue;
+				}
 				bool rebuild;
 				{
 					std::shared_lock<std::shared_mutex> r(dataset_lock);
 					rebuild = (dataset.generation() == 0) || (dataset.key() != j.seed_hash);
 				}
 				if (rebuild) {
-					std::unique_lock<std::shared_mutex> x(dataset_lock);
-					if ((dataset.generation() == 0) || (dataset.key() != j.seed_hash)) {
-						LOGINFO(1, "preparing the RandomX dataset (about a minute)");
-						if (!dataset.prepare(j.seed_hash, std::max(1u, std::thread::hardware_concurrency()))) {
-							LOGERR(0, "cannot allocate the RandomX dataset (about 2.1 GiB); run without --fast");
-							stop = true;
-							return;
+					++dataset_waiting;
+					bool ok = true;
+					{
+						std::unique_lock<std::shared_mutex> x(dataset_lock);
+						if ((dataset.generation() == 0) || (dataset.key() != j.seed_hash)) {
+							LOGINFO(1, "preparing the RandomX dataset (about a minute)");
+							ok = dataset.prepare(j.seed_hash, std::max(1u, std::thread::hardware_concurrency()));
 						}
 					}
+					--dataset_waiting;
+					if (!ok) {
+						LOGERR(0, "cannot allocate the RandomX dataset (about 2.1 GiB); run without --fast");
+						stop = true;
+						return;
+					}
+					continue;
 				}
 			}
 			else if (!hasher.set_key(j.seed_hash)) {
@@ -328,9 +342,11 @@ struct Miner
 			memcpy(header, j.blob, HEADER_SIZE);
 			const difficulty_type diff(j.difficulty);
 			// each thread takes every opt.threads-th nonce
-			for (uint64_t n = index; (n <= UINT32_MAX) && !stop && (job_generation.load() == gen);) {
+			uint64_t n = (gen == last_gen) ? next_n : index;
+			while ((n <= UINT32_MAX) && !stop && (job_generation.load() == gen)) {
 				std::shared_lock<std::shared_mutex> r(dataset_lock, std::defer_lock);
 				if (opt.fast) {
+					if (dataset_waiting.load()) break;
 					r.lock();
 					if ((dataset.key() != j.seed_hash) || !hasher.use_dataset(dataset)) break;
 				}
@@ -341,8 +357,12 @@ struct Miner
 					if (diff.check_pow(pow)) submit(j.job_id, static_cast<uint32_t>(n));
 				}
 			}
-			// nonces exhausted: wait for the next job
-			while (!stop && (job_generation.load() == gen)) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			last_gen = gen;
+			next_n = n;
+			// nonces exhausted: wait for the next job (after a break for the dataset, go on at once)
+			if (n > UINT32_MAX) {
+				while (!stop && (job_generation.load() == gen)) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			}
 		}
 	}
 };

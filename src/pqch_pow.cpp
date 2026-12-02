@@ -92,7 +92,11 @@ bool PowDataset::prepare(const hash& key, unsigned threads)
 	for (unsigned i = 0; i < threads; ++i) {
 		const unsigned long start = items * i / threads;
 		const unsigned long end = items * (i + 1) / threads;
-		workers.emplace_back([this, start, end]() { randomx_init_dataset(m_dataset, m_cache, start, end - start); });
+		workers.emplace_back([this, start, end]() {
+			// started by a miner thread pinned to one CPU: without this every builder would share that CPU
+			unpin_current_thread();
+			randomx_init_dataset(m_dataset, m_cache, start, end - start);
+		});
 	}
 	for (std::thread& w : workers) w.join();
 

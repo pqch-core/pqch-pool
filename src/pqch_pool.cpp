@@ -139,6 +139,11 @@ struct Pool : public P2PHandler, public StratumHandler
 	PowHasher net_hasher;                 // loop thread only
 	PowDataset dataset;                   // fast mode: shared by the miner threads
 	std::shared_mutex dataset_lock;       // miners hash under a shared lock; rebuilding takes it exclusively
+	// Threads waiting to take dataset_lock exclusively. The miners hash under the shared lock in short
+	// batches and, on Linux, a waiting writer does not stop new readers: with a few threads hashing, the
+	// others waited for ever after the first RandomX key change (block 8256, 2 Dec 2026). While this is
+	// not zero the miners stop taking the shared lock.
+	std::atomic<unsigned> dataset_waiting{ 0 };
 
 	std::atomic<uint64_t> current_generation{ 0 };
 	std::atomic<bool> stop{ false };
@@ -566,17 +571,29 @@ struct Pool : public P2PHandler, public StratumHandler
 				continue;
 			}
 			if (opt.fast) {
+				if (dataset_waiting.load()) {
+					// another thread is rebuilding the dataset or waiting to: let it through
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+					continue;
+				}
 				bool rebuild;
 				{
 					std::shared_lock<std::shared_mutex> r(dataset_lock);
 					rebuild = (dataset.generation() == 0) || (dataset.key() != w.tmpl.seed_hash);
 				}
 				if (rebuild) {
-					std::unique_lock<std::shared_mutex> x(dataset_lock);
-					if (!dataset.prepare(w.tmpl.seed_hash, static_cast<unsigned>(std::max<size_t>(1, std::thread::hardware_concurrency())))) {
+					++dataset_waiting;
+					bool ok;
+					{
+						std::unique_lock<std::shared_mutex> x(dataset_lock);
+						ok = dataset.prepare(w.tmpl.seed_hash, static_cast<unsigned>(std::max<size_t>(1, std::thread::hardware_concurrency())));
+					}
+					--dataset_waiting;
+					if (!ok) {
 						stop = true;
 						return;
 					}
+					continue; // read the work again: it may have changed during the rebuild
 				}
 			}
 			else if (!hasher.set_key(w.tmpl.seed_hash)) {
@@ -589,6 +606,7 @@ struct Pool : public P2PHandler, public StratumHandler
 				// batches of 16 hashes; in fast mode under the dataset's shared lock (it may be rebuilt in between)
 				std::shared_lock<std::shared_mutex> r(dataset_lock, std::defer_lock);
 				if (opt.fast) {
+					if (dataset_waiting.load()) break;
 					r.lock();
 					if ((dataset.key() != w.tmpl.seed_hash) || !hasher.use_dataset(dataset)) break;
 				}

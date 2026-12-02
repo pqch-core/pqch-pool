@@ -33,6 +33,10 @@ std::vector<unsigned> mining_cpu_order();
 // Pin the calling thread to one logical CPU. False if not supported or refused (the thread keeps running).
 bool pin_current_thread(unsigned cpu);
 
+// Let the calling thread run again on every CPU the process may use. A thread starts with the CPUs of
+// the thread that created it, so helpers started by a pinned miner thread (the dataset build) call this.
+void unpin_current_thread();
+
 // Number of physical cores (0 if unknown), for the log and the hints.
 unsigned physical_core_count();
 

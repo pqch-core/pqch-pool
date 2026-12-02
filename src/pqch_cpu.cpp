@@ -34,6 +34,7 @@
 #include <fstream>
 #include <sched.h>
 #include <sstream>
+#include <unistd.h>
 #include <thread>
 #endif
 
@@ -153,6 +154,23 @@ bool pin_current_thread(unsigned cpu)
 #else
 	(void)cpu;
 	return false;
+#endif
+}
+
+void unpin_current_thread()
+{
+#ifdef _WIN32
+	DWORD_PTR process = 0, system = 0;
+	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) && process) {
+		SetThreadAffinityMask(GetCurrentThread(), process);
+	}
+#elif defined(__linux__)
+	// The main thread (its id is the process id) is never pinned: take its CPUs.
+	cpu_set_t set;
+	CPU_ZERO(&set);
+	if (sched_getaffinity(getpid(), sizeof(set), &set) == 0) {
+		sched_setaffinity(0, sizeof(set), &set);
+	}
 #endif
 }
 
