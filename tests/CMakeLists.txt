@@ -95,6 +95,7 @@ set(SOURCES
 	../src/pqchd.cpp
 	../src/pqch_block.cpp
 	../src/pqch_pow.cpp
+	../src/pqch_cpu.cpp
 	../src/pqch_sidechain.cpp
 	../src/pqch_share.cpp
 	../src/pqch_stratum.cpp
